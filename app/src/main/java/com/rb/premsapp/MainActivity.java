@@ -13,6 +13,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.security.KeyChain;
 import android.text.Editable;
 import android.text.TextWatcher;
 import android.view.Gravity;
@@ -21,10 +22,12 @@ import android.view.MenuItem;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.InputMethodManager;
+import android.webkit.ClientCertRequest;
 import android.webkit.CookieManager;
 import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebStorage;
@@ -59,6 +62,8 @@ import org.json.JSONTokener;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.security.PrivateKey;
+import java.security.cert.X509Certificate;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
@@ -107,6 +112,7 @@ public class MainActivity extends AppCompatActivity {
     private int dashTries = 0;
     private int cardTries = 0;
     private String webTitle = "";
+    private String loadError = "";
     private final CardAdapter cardAdapter = new CardAdapter();
 
     private ValueCallback<Uri[]> filePathCb;
@@ -299,7 +305,33 @@ public class MainActivity extends AppCompatActivity {
 
             @Override
             public void onPageStarted(WebView v, String url, Bitmap f) {
+                loadError = "";
                 progress.setVisibility(View.VISIBLE);
+            }
+
+            @Override
+            public void onReceivedError(WebView v, WebResourceRequest r, WebResourceError e) {
+                if (r.isForMainFrame()) {
+                    loadError = "Can't load PREMS (" + e.getDescription() + ").";
+                }
+            }
+
+            // PREMS asks for the digital certificate installed on this phone.
+            @Override
+            public void onReceivedClientCertRequest(WebView v, ClientCertRequest req) {
+                String saved = prefs.getString("certAlias", null);
+                if (saved != null) {
+                    useCert(req, saved);
+                    return;
+                }
+                KeyChain.choosePrivateKeyAlias(MainActivity.this, alias -> {
+                    if (alias == null) {
+                        req.ignore();
+                        return;
+                    }
+                    prefs.edit().putString("certAlias", alias).apply();
+                    useCert(req, alias);
+                }, req.getKeyTypes(), req.getPrincipals(), req.getHost(), req.getPort(), null);
             }
 
             @Override
@@ -354,6 +386,24 @@ public class MainActivity extends AppCompatActivity {
         });
     }
 
+    private void useCert(final ClientCertRequest req, final String alias) {
+        new Thread(() -> {
+            try {
+                PrivateKey key = KeyChain.getPrivateKey(this, alias);
+                X509Certificate[] chain = KeyChain.getCertificateChain(this, alias);
+                if (key != null && chain != null) {
+                    req.proceed(key, chain);
+                } else {
+                    prefs.edit().remove("certAlias").apply();
+                    req.ignore();
+                }
+            } catch (Exception e) {
+                prefs.edit().remove("certAlias").apply();
+                req.ignore();
+            }
+        }).start();
+    }
+
     // ------------------------------------------------------------------ sign-in flow
 
     private void setupLogin() {
@@ -397,9 +447,12 @@ public class MainActivity extends AppCompatActivity {
         showChecking("Signing in...");
         phase = Phase.LOGGING_IN;
         phaseStart = System.currentTimeMillis();
+        web.evaluateJavascript(premsJs, null);
         js("__prems.login(" + JSONObject.quote(u) + "," + JSONObject.quote(p) + ")", o -> {
             if (o == null || !o.optBoolean("ok")) {
-                showLoginForm("Couldn't reach the PREMS sign-in form. Check your connection or use website login.");
+                showLoginForm(loadError.isEmpty()
+                        ? "The PREMS sign-in page isn't ready. Pull the page again with Login, or use website login."
+                        : loadError + " Use website login to pick your certificate.");
                 web.reload();
                 return;
             }
@@ -425,7 +478,7 @@ public class MainActivity extends AppCompatActivity {
             long elapsed = System.currentTimeMillis() - phaseStart;
             if (phase == Phase.CHECK) {
                 if (app) enterReady();
-                else if (login || elapsed > 12000) showLoginForm(null);
+                else if (login || elapsed > 12000) showLoginForm(loadError.isEmpty() ? null : loadError + " Try Login, or use website login.");
             } else if (phase == Phase.LOGGING_IN) {
                 if (app) {
                     enterReady();
